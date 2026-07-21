@@ -59,6 +59,12 @@ CONFIG_PATH = os.path.join(APP_DIR, 'config.json')
 AUTH_COOKIE_NAME = 'yt_dlp_desktop_auth'
 SESSION_TOKEN = os.urandom(24).hex()
 
+# Managed, user-writable yt-dlp binary dir (frozen builds cannot update the app bundle in-place)
+_MANAGED_YTDLP_DIR = os.path.join(APP_DIR, 'bin')
+_MANAGED_YTDLP_PATH = os.path.join(_MANAGED_YTDLP_DIR, 'yt-dlp')
+if sys.platform == 'win32':
+    _MANAGED_YTDLP_PATH += '.exe'
+
 # Required for YouTube JS challenge solving (yt-dlp >= 2026.06)
 _YT_DLP_EXTRA_ARGS = ['--remote-components', 'ejs:github']
 
@@ -134,7 +140,13 @@ def _get_bundled_yt_dlp_path():
 
 
 def _get_yt_dlp_executable():
-    """Prefer the bundled yt-dlp in packaged builds; otherwise use PATH."""
+    """Return the yt-dlp executable to use. Preference:
+    1. User-managed updated binary (~/.yt-dlp-desktop/bin)
+    2. Bundled binary in frozen builds
+    3. 'yt-dlp' from PATH
+    """
+    if os.path.exists(_MANAGED_YTDLP_PATH):
+        return _MANAGED_YTDLP_PATH
     bundled = _get_bundled_yt_dlp_path()
     if bundled:
         bundle_bin = os.path.dirname(bundled)
@@ -1204,31 +1216,85 @@ def check_update():
 
 @app.route('/update-ytdlp', methods=['POST'])
 def update_ytdlp():
-    """Update yt-dlp — uses self-update or pip fallback depending on install method."""
+    """Update yt-dlp — frozen builds download a fresh binary to the user's app dir;
+    source/pip installs use yt-dlp -U or pip as before."""
     def _do_update():
-        # Try yt-dlp's built-in updater first
-        result = subprocess.run(
-            [_get_yt_dlp_executable(), '-U'],
-            capture_output=True, text=True, timeout=120
-        )
-        output = (result.stdout + result.stderr).strip()
-        pip_installed = 'pip' in output.lower() and result.returncode != 0
-        if result.returncode == 0 and not pip_installed:
-            return output, None
+        os.makedirs(_MANAGED_YTDLP_DIR, exist_ok=True)
 
-        # Fall back to pip when yt-dlp was installed via pip/wheel
-        if pip_installed or result.returncode != 0:
-            log('UPDATE', 'pip-installed yt-dlp detected; upgrading via pip')
-            pip_result = subprocess.run(
-                [sys.executable, '-m', 'pip', 'install', '--upgrade', 'yt-dlp'],
-                capture_output=True, text=True, timeout=180
+        # Source / pip installs: let yt-dlp self-update or pip handle it
+        if not getattr(sys, 'frozen', False):
+            result = subprocess.run(
+                [_get_yt_dlp_executable(), '-U'],
+                capture_output=True, text=True, timeout=120
             )
-            pip_output = (pip_result.stdout + pip_result.stderr).strip()
-            if pip_result.returncode == 0:
-                return pip_output or 'yt-dlp updated via pip', None
-            return None, pip_output or 'pip upgrade failed'
+            output = (result.stdout + result.stderr).strip()
+            pip_installed = 'pip' in output.lower() and result.returncode != 0
+            if result.returncode == 0 and not pip_installed:
+                return output, None
 
-        return None, output or 'Update failed'
+            if pip_installed or result.returncode != 0:
+                log('UPDATE', 'pip-installed yt-dlp detected; upgrading via pip')
+                pip_result = subprocess.run(
+                    [sys.executable, '-m', 'pip', 'install', '--upgrade', 'yt-dlp'],
+                    capture_output=True, text=True, timeout=180
+                )
+                pip_output = (pip_result.stdout + pip_result.stderr).strip()
+                if pip_result.returncode == 0:
+                    return pip_output or 'yt-dlp updated via pip', None
+                return None, pip_output or 'pip upgrade failed'
+
+            return None, output or 'Update failed'
+
+        # Frozen builds: download the latest standalone yt-dlp binary into the managed dir
+        log('UPDATE', f'Downloading latest yt-dlp to {_MANAGED_YTDLP_PATH}')
+        try:
+            req = urllib.request.Request(
+                'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest',
+                headers={'User-Agent': 'YT-DLP-Desktop/1.0'}
+            )
+            with urllib.request.urlopen(req, timeout=10, context=_get_ssl_context()) as resp:
+                release = json.loads(resp.read().decode())
+            latest_tag = release.get('tag_name', '').strip()
+            if not latest_tag:
+                return None, 'Could not determine latest yt-dlp release'
+
+            # Pick the macOS / Linux / Windows standalone binary asset
+            asset_name = None
+            if sys.platform == 'darwin':
+                asset_name = 'yt-dlp_macos'
+            elif sys.platform == 'win32':
+                asset_name = 'yt-dlp.exe'
+            else:
+                asset_name = 'yt-dlp'
+
+            asset_url = None
+            for asset in release.get('assets', []):
+                if asset.get('name') == asset_name:
+                    asset_url = asset.get('browser_download_url')
+                    break
+
+            if not asset_url:
+                return None, f'No standalone asset found for {asset_name}'
+
+            # Download to a temp file, then atomically replace
+            tmp_path = _MANAGED_YTDLP_PATH + '.tmp'
+            with urllib.request.urlopen(asset_url, timeout=120, context=_get_ssl_context()) as src:
+                with open(tmp_path, 'wb') as dst:
+                    dst.write(src.read())
+            os.replace(tmp_path, _MANAGED_YTDLP_PATH)
+
+            if sys.platform != 'win32':
+                os.chmod(_MANAGED_YTDLP_PATH, 0o755)
+
+            # Validate
+            ver_result = subprocess.run([_MANAGED_YTDLP_PATH, '--version'], capture_output=True, text=True, timeout=15)
+            if ver_result.returncode != 0:
+                return None, 'Downloaded binary is not executable or does not run'
+
+            log('UPDATE', f'yt-dlp updated to {ver_result.stdout.strip()}')
+            return f'yt-dlp updated to {ver_result.stdout.strip()}', None
+        except Exception as e:
+            return None, f'Update failed: {str(e)[:200]}'
 
     try:
         message, error = _do_update()
